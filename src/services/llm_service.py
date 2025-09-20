@@ -12,7 +12,15 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.config.config_settings import settings
 from src.config.logging_config import get_logger, log_execution_time, CustomLoggerTracker
-from src.models.schemas import SearchResult, RAGResponse
+from src.models.schemas import (
+    SearchResult,
+    RAGResponse,
+    EvaluationRubric,
+    CriterionScore,
+    ReliabilitySignals,
+    EvaluationRecord,
+    TopicCandidate,
+)
 from src.utilities.arabic_utils import arabic_processor
 from src.services.resource_manager import resource_manager
 
@@ -263,42 +271,189 @@ You are an assistant specialized in Arabic secondary education. Answer the stude
                 qs.append(s.lstrip('- •0123456789. ').strip())
         return qs[:num_questions]
 
-    async def evaluate_answer(self, question: str, student_answer: str, correct_answer: str) -> Dict[str, Any]:
-        prompt = f"""
-قم بتقييم إجابة الطالب مقارنة بالإجابة الصحيحة وأعط تقييماً مفصلاً:
+    async def generate_scoped_questions_with_citations(
+        self,
+        labeled_context: List[Dict[str, Any]],
+        num_questions: int = 5,
+        language: str = "ar",
+    ) -> List[Dict[str, Any]]:
+        """Generate exactly N questions using provided labeled context and return questions with citations.
 
-السؤال: {question}
+        labeled_context: List of {"id": "S1", "text": str, "meta": {source_file, page, chapter, section}}
+        Returns: [{"question": str, "sources": ["S1","S3"]}, ...]
+        """
+        # Build labeled context block
+        parts: List[str] = []
+        for item in labeled_context:
+            src_meta = item.get("meta", {})
+            src_label = item.get("id")
+            file_name = os.path.basename(str(src_meta.get("source_file", "")))
+            page = src_meta.get("page")
+            chapter = src_meta.get("chapter")
+            header_bits = [f"{src_label}", file_name]
+            if chapter:
+                header_bits.append(f"chapter: {chapter}")
+            if page is not None:
+                header_bits.append(f"page: {page}")
+            header = " | ".join(header_bits)
+            parts.append(f"[{header}]\n{item.get('text','')}")
+        context_block = "\n\n".join(parts)
 
-إجابة الطالب: {student_answer}
+        # Instruction and format
+        if language in ("ar", "mixed"):
+            instruction = (
+                f"أنشئ بالضبط {num_questions} أسئلة قصيرة وواضحة تعتمد فقط على المصادر الموسومة أدناه. "
+                "لكل سؤال أرفق مصادرك كقائمة من معرفات المصادر مثل ['S1','S3']. "
+                "أعِد الناتج بصيغة JSON فقط دون نص إضافي وفق البنية: "
+                "{\"questions\":[{\"question\":\"...\",\"sources\":[\"S1\"]}, ...]}"
+            )
+        else:
+            instruction = (
+                f"Generate exactly {num_questions} concise questions using ONLY the labeled sources below. "
+                "For each question, include citations as a list of source ids like ['S1','S3']. "
+                "Return JSON only with the shape: {\"questions\":[{\"question\":\"...\",\"sources\":[\"S1\"]}, ...]}"
+            )
 
-الإجابة الصحيحة: {correct_answer}
+        prompt = (
+            f"{instruction}\n\n"
+            f"## Labeled Sources\n{context_block}\n\n"
+            f"JSON:"
+        )
 
-يرجى تقديم التقييم في الشكل التالي:
-- الدرجة: (من 0 إلى 10)
-- النقاط الصحيحة:
-- النقاط المفقودة:
-- اقتراحات للتحسين:
-
-التقييم:
-"""
-        evaluation = await self._generate_text(prompt)
-        score = 5
+        raw = await self._generate_text(prompt)
+        # Try parse JSON
         try:
-            import re
-            for line in evaluation.split('\n'):
-                if 'الدرجة' in line or 'Score' in line:
-                    nums = re.findall(r'\d+', line)
-                    if nums:
-                        score = min(10, max(0, int(nums[0])))
-                        break
+            data = json.loads(raw)
+            questions = data.get("questions", [])
+            # normalize and clamp to exactly N
+            out: List[Dict[str, Any]] = []
+            for q in questions[:num_questions]:
+                qq = {
+                    "question": str(q.get("question", "")).strip(),
+                    "sources": [str(s) for s in (q.get("sources", []) or [])],
+                }
+                if qq["question"]:
+                    out.append(qq)
+            # pad if fewer than requested (fallback: take first label)
+            while len(out) < num_questions:
+                out.append({"question": "", "sources": [labeled_context[0]["id"]] if labeled_context else []})
+            return out[:num_questions]
         except Exception:
-            pass
-        return {
-            "score": score,
-            "max_score": 10,
-            "evaluation": evaluation,
-            "percentage": (score / 10) * 100,
-        }
+            # Fallback: parse list lines and attach first source
+            qs: List[Dict[str, Any]] = []
+            for line in raw.split('\n'):
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith('- ') or any(s.startswith(f"{i}.") for i in range(1, 11)):
+                    text = s.lstrip('- 0123456789.').strip()
+                    qs.append({
+                        "question": text,
+                        "sources": [labeled_context[0]["id"]] if labeled_context else []
+                    })
+            return qs[:num_questions]
+
+    async def evaluate_answer(self, question: str, student_answer: str, correct_answer: str) -> Dict[str, Any]:
+        rubric = EvaluationRubric(
+            criteria=[
+                {"id": "correctness", "name": "Correctness", "weight": 0.4},
+                {"id": "completeness", "name": "Completeness", "weight": 0.25},
+                {"id": "reasoning", "name": "Reasoning", "weight": 0.2},
+                {"id": "clarity", "name": "Clarity", "weight": 0.1},
+                {"id": "language", "name": "Language Quality", "weight": 0.05},
+            ]
+        )
+
+        rubric_json = rubric.model_dump()
+        prompt = (
+            "قيم إجابة الطالب مقارنة بالإجابة المرجعية وفق المعايير التالية، وأعد JSON فقط.\n"
+            f"السؤال: {question}\n\n"
+            f"إجابة الطالب: {student_answer}\n\n"
+            f"الإجابة المرجعية: {correct_answer}\n\n"
+            "المعايير (id, name, weight):\n"
+            f"{json.dumps(rubric_json['criteria'], ensure_ascii=False)}\n\n"
+            "أعد JSON بالشكل التالي فقط: {\n"
+            " \"total_score\": number (0-10),\n"
+            " \"criteria_scores\": [{\"id\":str, \"name\":str, \"weight\":number, \"score\":number (0-1), \"rationale\":str}],\n"
+            " \"reliability\": {\"hallucination_risk\":0-1, \"off_topic_risk\":0-1, \"citation_coverage\":0-1, \"language_match\":0-1, \"length_adequacy\":0-1},\n"
+            " \"evaluation_text\": str\n"
+            "}"
+        )
+
+        raw = await self._generate_text(prompt)
+        try:
+            data = json.loads(raw)
+        except Exception:
+            # Fallback minimal structure
+            data = {
+                "total_score": 5.0,
+                "criteria_scores": [
+                    {"id": c["id"], "name": c["name"], "weight": c["weight"], "score": 0.5, "rationale": ""}
+                    for c in rubric_json["criteria"]
+                ],
+                "reliability": {
+                    "hallucination_risk": 0.0,
+                    "off_topic_risk": 0.0,
+                    "citation_coverage": 0.0,
+                    "language_match": 1.0,
+                    "length_adequacy": 0.5,
+                },
+                "evaluation_text": raw,
+            }
+
+        # Normalize and clamp
+        try:
+            total = float(data.get("total_score", 0.0))
+            total = max(0.0, min(10.0, total))
+            crit = []
+            for c in data.get("criteria_scores", []):
+                crit.append(CriterionScore(
+                    id=str(c.get("id", "")),
+                    name=str(c.get("name", "")),
+                    weight=float(c.get("weight", 0.0)),
+                    score=max(0.0, min(1.0, float(c.get("score", 0.0)))),
+                    rationale=str(c.get("rationale", "")) or None,
+                ).model_dump())
+            rel = data.get("reliability", {})
+            reliability = ReliabilitySignals(
+                hallucination_risk=max(0.0, min(1.0, float(rel.get("hallucination_risk", 0.0)))),
+                off_topic_risk=max(0.0, min(1.0, float(rel.get("off_topic_risk", 0.0)))),
+                citation_coverage=max(0.0, min(1.0, float(rel.get("citation_coverage", 0.0)))),
+                language_match=max(0.0, min(1.0, float(rel.get("language_match", 1.0)))),
+                length_adequacy=max(0.0, min(1.0, float(rel.get("length_adequacy", 0.5)))),
+            ).model_dump()
+
+            record = EvaluationRecord(
+                question=question,
+                student_answer=student_answer,
+                correct_answer=correct_answer,
+                rubric=EvaluationRubric(criteria=[
+                    # rebuild rubric pydantic objects
+                    type("RC", (), {})
+                ]).model_copy(update=rubric_json),
+                total_score=total,
+                criteria_scores=[CriterionScore(**c) for c in crit],
+                reliability=ReliabilitySignals(**reliability),
+                evaluation_text=str(data.get("evaluation_text", "")),
+                created_at=datetime.utcnow(),
+            )
+            # Return dict for API compatibility
+            return record.model_dump()
+        except Exception:
+            # Minimal fallback
+            return {
+                "total_score": 5.0,
+                "criteria_scores": [],
+                "reliability": {
+                    "hallucination_risk": 0.0,
+                    "off_topic_risk": 0.0,
+                    "citation_coverage": 0.0,
+                    "language_match": 1.0,
+                    "length_adequacy": 0.5
+                },
+                "evaluation_text": raw,
+                "created_at": datetime.utcnow().isoformat(),
+            }
 
     async def health_check(self) -> bool:
         try:
@@ -315,6 +470,60 @@ You are an assistant specialized in Arabic secondary education. Answer the stude
             "model": self.model,
             "healthy": healthy,
         }
+
+    async def classify_topic(
+        self,
+        question: str,
+        answer: Optional[str],
+        candidates: List[Dict[str, Any]],
+        language: str = "ar",
+    ) -> List[TopicCandidate]:
+        """LLM-based topic classification over a provided candidate list.
+
+        candidates: list of {topic_id, topic_name, context?}
+        Returns ranked candidates with confidence in [0,1].
+        """
+        # Build prompt
+        lines = []
+        for i, c in enumerate(candidates, 1):
+            line = {
+                "id": c.get("topic_id"),
+                "name": c.get("topic_name"),
+                "context": (c.get("context") or "")[:300],
+            }
+            lines.append(line)
+        if language in ("ar", "mixed"):
+            instruction = (
+                "صنّف السؤال والإجابة (إن وجدت) إلى أقرب موضوع من القائمة التالية. "
+                "أعد JSON فقط يحوي قائمة 'candidates' كل عنصر فيها: {topic_id, topic_name, confidence}. "
+                "قِيِّم الثقة بين 0 و1."
+            )
+        else:
+            instruction = (
+                "Classify the Q&A to the closest topic from the list. "
+                "Return JSON only: {\"candidates\":[{\"topic_id\":int|null,\"topic_name\":str,\"confidence\":0-1}]}."
+            )
+        payload = {
+            "question": question,
+            "answer": answer or "",
+            "topics": lines,
+        }
+        prompt = f"{instruction}\n\nDATA:\n{json.dumps(payload, ensure_ascii=False)}\n\nJSON:"
+        raw = await self._generate_text(prompt)
+        out: List[TopicCandidate] = []
+        try:
+            data = json.loads(raw)
+            for c in data.get("candidates", []):
+                out.append(TopicCandidate(
+                    topic_id=c.get("topic_id"),
+                    topic_name=str(c.get("topic_name", "")),
+                    confidence=max(0.0, min(1.0, float(c.get("confidence", 0.0))))
+                ))
+        except Exception:
+            # Fallback: choose the first candidate heuristically
+            if lines:
+                out.append(TopicCandidate(topic_id=lines[0]["id"], topic_name=lines[0]["name"], confidence=0.5))
+        return out
 
 
 # Global instance

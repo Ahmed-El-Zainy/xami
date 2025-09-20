@@ -87,11 +87,16 @@ class VectorDBService:
                     ("curriculum", models.PayloadSchemaType.KEYWORD),
                     ("grade", models.PayloadSchemaType.KEYWORD),
                     ("subject", models.PayloadSchemaType.KEYWORD),
+                    ("subject_id", models.PayloadSchemaType.INTEGER),
                     ("term", models.PayloadSchemaType.KEYWORD),
                     ("book", models.PayloadSchemaType.KEYWORD),
                     ("chapter", models.PayloadSchemaType.KEYWORD),
                     ("section", models.PayloadSchemaType.KEYWORD),
                     ("page", models.PayloadSchemaType.INTEGER),
+                    ("topics", models.PayloadSchemaType.NESTED),
+                    ("topic_details", models.PayloadSchemaType.TEXT),
+                    ("assigned_topics", models.PayloadSchemaType.NESTED),
+                    ("last_assigned_topic", models.PayloadSchemaType.NESTED),
                 ]:
                     try:
                         self.client.create_payload_index(
@@ -157,11 +162,15 @@ class VectorDBService:
                     "curriculum": meta.get("curriculum"),
                     "grade": meta.get("grade"),
                     "subject": meta.get("subject"),
+                    "subject_id": meta.get("subject_id"),
                     "term": meta.get("term"),  # first|second
                     "book": meta.get("book"),
                     "chapter": meta.get("chapter"),
                     "section": meta.get("section"),
                     "page": meta.get("page"),
+                    # topics
+                    "topics": meta.get("topics"),
+                    "topic_details": meta.get("topic_details"),
                     # provenance
                     "source_file": meta.get("source_file"),
                     "chunk_number": meta.get("chunk_number"),
@@ -364,6 +373,29 @@ class VectorDBService:
             
         except Exception as e:
             self.logger.error(f"Error creating index: {str(e)}")
+            return False
+
+    async def update_payload_by_chunk_ids(self, chunk_ids: List[str], payload_updates: Dict[str, Any]) -> bool:
+        """Update payload fields for points selected by their chunk_id payload field."""
+        if not self.client:
+            await self.initialize()
+        try:
+            if not chunk_ids:
+                return True
+            # Build a filter matching any of the chunk_ids
+            should_conditions = [
+                FieldCondition(key="chunk_id", match=MatchValue(value=cid)) for cid in chunk_ids
+            ]
+            selector = models.FilterSelector(filter=models.Filter(should=should_conditions))
+            operation_info = self.client.set_payload(
+                collection_name=self.collection_name,
+                payload=payload_updates,
+                points=selector,
+                wait=True,
+            )
+            return operation_info.status == models.UpdateStatus.COMPLETED
+        except Exception as e:
+            self.logger.error(f"Error updating payload by chunk_ids: {str(e)}")
             return False
     
     async def health_check(self) -> bool:

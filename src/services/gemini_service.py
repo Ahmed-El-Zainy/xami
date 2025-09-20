@@ -2,8 +2,11 @@
 import asyncio
 import time
 from typing import List, Dict, Any, Optional
-import google.generativeai as genai
-from google.generativeai.types import HarmCategory, HarmBlockThreshold
+# Lazy import to avoid startup failure if google-generativeai version mismatches
+genai = None  # type: ignore
+# Do not import google.generativeai.types at module import time to prevent crashes
+HarmCategory = None  # type: ignore
+HarmBlockThreshold = None  # type: ignore
 import json
 import os 
 import sys 
@@ -48,7 +51,21 @@ class GeminiService:
             
             self.logger.info(f"Initializing Gemini API with model: {settings.GEMINI_MODEL}")
             
-            # Configure the API
+            # Import and configure the API lazily to tolerate missing/incompatible installs
+            global genai
+            if genai is None:
+                try:
+                    import google.generativeai as genai  # type: ignore
+                except Exception as e:
+                    raise RuntimeError(f"google-generativeai import failed: {e}")
+            # Also try to import types lazily for safety settings; tolerate failure
+            global HarmCategory, HarmBlockThreshold
+            if HarmCategory is None or HarmBlockThreshold is None:
+                try:
+                    from google.generativeai.types import HarmCategory as _HC, HarmBlockThreshold as _HBT  # type: ignore
+                    HarmCategory, HarmBlockThreshold = _HC, _HBT
+                except Exception:
+                    HarmCategory, HarmBlockThreshold = None, None
             genai.configure(api_key=settings.GEMINI_API_KEY)
             
             # Initialize the model
@@ -69,6 +86,8 @@ class GeminiService:
     
     def _get_generation_config(self):
         """Get generation configuration for Gemini"""
+        if genai is None:
+            return None
         return genai.types.GenerationConfig(
             candidate_count=1,
             temperature=0.7,
@@ -79,6 +98,8 @@ class GeminiService:
     
     def _get_safety_settings(self):
         """Get safety settings for Gemini"""
+        if HarmCategory is None or HarmBlockThreshold is None:
+            return []
         return [
             {
                 "category": HarmCategory.HARM_CATEGORY_HARASSMENT,

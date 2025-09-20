@@ -13,6 +13,27 @@ __pycache__/
 *.json
 /assets/Physics_ARABIC_3_Secondary_images
 /assets/Physics_ARABIC_3_Secondary.pdf
+# Large local artifacts (do not version)
+data/qdrant/
+data/uploads/
+data/processed/
+data/chunks/
+data/evals/
+logs/
+*.log
+api.out
+gradio.out
+.api.pid
+.gradio.pid
+*.tgz
+*.zip
+*.pdf
+src/dotsOCR/DotsOCR/**/*.safetensors
+src/dotsOCR/DotsOCR/**/*.bin
+src/dotsOCR/DotsOCR/**/*.pt
+src/dotsOCR/DotsOCR/**/model-*.safetensors
+src/dotsOCR/DotsOCR/**/model-*.bin
+src/dotsOCR/DotsOCR/**/model-*.pt
 build/
 develop-eggs/
 dist/

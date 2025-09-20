@@ -47,7 +47,7 @@ class TextProcessor:
         source_file: str,
         metadata: Optional[Dict[str, Any]] = None
     ) -> List[TextChunk]:
-        """Process text and split into chunks"""
+        """Process text and split into chunks with per-page linkage when available."""
         
         if not text or len(text.strip()) < settings.MIN_CHUNK_SIZE:
             self.logger.warning(f"Text too short for processing: {len(text)} characters")
@@ -56,50 +56,60 @@ class TextProcessor:
         try:
             self.logger.info(f"Processing text from {source_file}")
             
-            # Clean the text
-            cleaned_text = self._clean_text(text)
+            # Split by OCR page markers first to preserve page linkage
+            pages: List[tuple[int, str]] = self._split_by_page_markers(text)
+            if not pages:
+                # Fallback to single page when no markers were found
+                pages = [(1, text)]
             
-            # Get text statistics
-            text_stats = arabic_processor.get_text_statistics(cleaned_text)
-            self.logger.info(f"Text stats: {text_stats}")
-            
-            # Split into chunks
-            chunks = await self._split_text_into_chunks(cleaned_text)
-            
-            # Create TextChunk objects
-            text_chunks = []
+            text_chunks: List[TextChunk] = []
+            global_chunk_index = 0
             base_metadata = metadata or {}
-            base_metadata.update({
-                "source_file": source_file,
-                "text_stats": text_stats,
-                "processing_method": "semantic_chunking"
-            })
             
-            for i, chunk_text in enumerate(chunks):
-                if len(chunk_text.strip()) >= settings.MIN_CHUNK_SIZE:
-                    chunk_id = str(uuid.uuid4())
-                    
-                    # Extract keywords for this chunk
-                    keywords = arabic_processor.extract_keywords(chunk_text, top_k=5)
-                    
-                    chunk_metadata = base_metadata.copy()
-                    chunk_metadata.update({
-                        "chunk_length": len(chunk_text),
-                        "keywords": keywords,
-                        "language": arabic_processor.detect_language(chunk_text),
-                        "chunk_number": i + 1,
-                        "total_chunks": len(chunks)
-                    })
-                    
-                    text_chunk = TextChunk(
-                        id=chunk_id,
-                        text=chunk_text.strip(),
-                        metadata=chunk_metadata,
-                        chunk_index=i,
-                        source_file=source_file
-                    )
-                    
-                    text_chunks.append(text_chunk)
+            for page_num, page_text in pages:
+                # Clean page text
+                cleaned_page_text = self._clean_text(page_text)
+                
+                # Skip empty pages
+                if not cleaned_page_text.strip():
+                    continue
+                
+                # Get page text statistics once per page
+                text_stats = arabic_processor.get_text_statistics(cleaned_page_text)
+                
+                # Split page into chunks
+                page_chunks = await self._split_text_into_chunks(cleaned_page_text)
+                
+                # Create TextChunk objects
+                for i, chunk_text in enumerate(page_chunks):
+                    if len(chunk_text.strip()) >= settings.MIN_CHUNK_SIZE:
+                        chunk_id = str(uuid.uuid4())
+                        
+                        keywords = arabic_processor.extract_keywords(chunk_text, top_k=5)
+                        
+                        chunk_metadata = base_metadata.copy()
+                        chunk_metadata.update({
+                            "source_file": source_file,
+                            "text_stats": text_stats,
+                            "processing_method": "semantic_chunking",
+                            "chunk_length": len(chunk_text),
+                            "keywords": keywords,
+                            "language": arabic_processor.detect_language(chunk_text),
+                            "chunk_number": global_chunk_index + 1,
+                            "page": page_num,
+                        })
+                        
+                        text_chunk = TextChunk(
+                            id=chunk_id,
+                            text=chunk_text.strip(),
+                            metadata=chunk_metadata,
+                            chunk_index=global_chunk_index,
+                            source_file=source_file,
+                            page_number=page_num,
+                        )
+                        
+                        text_chunks.append(text_chunk)
+                        global_chunk_index += 1
             
             self.logger.info(f"Created {len(text_chunks)} chunks from {source_file}")
             
@@ -204,6 +214,26 @@ class TextProcessor:
             start = end - overlap_words if overlap_words > 0 else end
         
         return chunks
+
+    def _split_by_page_markers(self, text: str) -> List[tuple[int, str]]:
+        """Split OCR text by markers like '--- Page N ---' and return list of (page, content)."""
+        try:
+            parts = re.split(r"---\s*Page\s*(\d+)\s*---", text)
+            if len(parts) <= 1:
+                return []
+            # parts structure: [pre, page1, content1, page2, content2, ...]
+            result: List[tuple[int, str]] = []
+            # Skip leading preface if exists (parts[0])
+            for i in range(1, len(parts), 2):
+                try:
+                    page_num = int(parts[i])
+                except ValueError:
+                    page_num = 1
+                content = parts[i + 1] if i + 1 < len(parts) else ""
+                result.append((page_num, content))
+            return result
+        except Exception:
+            return []
     
     async def _save_chunks_to_files(self, chunks: List[TextChunk], source_file: str):
         """Save chunks to individual files"""

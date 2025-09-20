@@ -48,6 +48,60 @@ class RAGResponse(BaseModel):
     processing_time: float
     confidence_score: float
 
+# Goal 3: Structured evaluation
+class RubricCriterion(BaseModel):
+    id: str
+    name: str
+    weight: float = Field(ge=0.0, le=1.0, default=0.2)
+    description: Optional[str] = None
+
+class EvaluationRubric(BaseModel):
+    criteria: List[RubricCriterion]
+    notes: Optional[str] = None
+
+class CriterionScore(BaseModel):
+    id: str
+    name: str
+    weight: float
+    score: float = Field(ge=0.0, le=1.0)
+    rationale: Optional[str] = None
+
+class ReliabilitySignals(BaseModel):
+    hallucination_risk: float = Field(ge=0.0, le=1.0, default=0.0)
+    off_topic_risk: float = Field(ge=0.0, le=1.0, default=0.0)
+    citation_coverage: float = Field(ge=0.0, le=1.0, default=0.0)
+    language_match: float = Field(ge=0.0, le=1.0, default=1.0)
+    length_adequacy: float = Field(ge=0.0, le=1.0, default=0.5)
+
+class EvaluationRecord(BaseModel):
+    question: str
+    student_answer: str
+    correct_answer: str
+    rubric: EvaluationRubric
+    total_score: float = Field(ge=0.0, le=10.0)
+    criteria_scores: List[CriterionScore]
+    reliability: ReliabilitySignals
+    evaluation_text: str
+    created_at: datetime
+    id: Optional[str] = None
+
+# Goal 4: Topic assignment
+class TopicCandidate(BaseModel):
+    topic_id: Optional[int] = None
+    topic_name: str
+    confidence: float = Field(ge=0.0, le=1.0, default=0.5)
+
+class TopicAssignmentRequest(BaseModel):
+    question: str
+    answer: Optional[str] = None
+    scope_filters: Optional[Dict[str, Any]] = None  # filter inside Qdrant for candidate topics
+    top_k: int = 5
+    update_qdrant: bool = False
+
+class TopicAssignmentResponse(BaseModel):
+    candidates: List[TopicCandidate]
+    assigned: Optional[TopicCandidate] = None
+
 class ProcessingStatus(BaseModel):
     status: str  # "processing", "completed", "failed"
     message: str

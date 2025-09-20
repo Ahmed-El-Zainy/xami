@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     PROCESSED_DIR: str = "data/processed"
     CHUNKS_DIR: str = "data/chunks"
     LOGS_DIR: str = "logs"
+    EVALS_DIR: str = "data/evals"
     
     # Logging
     LOG_LEVEL: str = "INFO"
@@ -76,5 +77,5 @@ settings = Settings()
 
 # Ensure directories exist
 for directory in [settings.UPLOAD_DIR, settings.PROCESSED_DIR, 
-                 settings.CHUNKS_DIR, settings.LOGS_DIR, settings.CHROMA_PERSIST_DIR]:
+                 settings.CHUNKS_DIR, settings.LOGS_DIR, settings.EVALS_DIR, settings.CHROMA_PERSIST_DIR]:
     os.makedirs(directory, exist_ok=True)

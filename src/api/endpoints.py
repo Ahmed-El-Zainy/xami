@@ -18,7 +18,8 @@ from src.config.config_settings import settings
 from src.config.logging_config import get_logger
 from src.models.schemas import (
     DocumentUpload, OCRResult, SearchQuery, SearchResult, 
-    RAGResponse, ProcessingStatus, DocumentInfo, HealthCheck
+    RAGResponse, ProcessingStatus, DocumentInfo, HealthCheck,
+    TopicAssignmentRequest, TopicAssignmentResponse, TopicCandidate
 )
 from src.services.ocr_service import ocr_service
 from src.services.text_processor import text_processor
@@ -27,6 +28,7 @@ from src.services.vector_db import vector_db_service
 from src.services.reranker import reranker_service
 from src.services.gemini_service import gemini_service
 from src.services.llm_service import llm_service
+from src.utilities.eval_store import eval_store
 from src.utilities.file_utils import file_manager
 
 # Initialize logger
@@ -50,11 +52,27 @@ class HierarchyMetadata(BaseModel):
     curriculum: Optional[str] = None
     grade: Optional[str] = None
     subject: Optional[str] = None
+    subject_id: Optional[int] = None
     term: Optional[str] = None  # first | second
     book: Optional[str] = None
     chapter: Optional[str] = None
     section: Optional[str] = None
     page: Optional[int] = None
+
+class TopicMetadata(BaseModel):
+    topic_name: str
+    topic_id: int
+
+class IndexLocalRequest(BaseModel):
+    pdf_path: str
+    hierarchy: Optional[HierarchyMetadata] = None
+    topics: Optional[List[TopicMetadata]] = None
+    topic_details: Optional[str] = None
+
+class TopicOptions(BaseModel):
+    topic_id: Optional[int] = None
+    topic_name: str
+    context: Optional[str] = None
 
 class SummarizeRequest(BaseModel):
     text: str
@@ -64,10 +82,26 @@ class QuestionGenerationRequest(BaseModel):
     text: str
     num_questions: int = 3
 
+class ScopedQuestionGenerationRequest(BaseModel):
+    # Scope selectors (at least one of book or topic should be provided)
+    curriculum: Optional[str] = None
+    grade: Optional[str] = None
+    subject: Optional[str] = None
+    subject_id: Optional[int] = None
+    term: Optional[str] = None
+    book: Optional[str] = None
+    chapter: Optional[str] = None
+    section: Optional[str] = None
+    topic_id: Optional[int] = None
+    topic_name: Optional[str] = None
+    num_questions: int = 5
+    language: Optional[str] = None  # default auto from content
+
 class AnswerEvaluationRequest(BaseModel):
     question: str
     student_answer: str
     correct_answer: str
+    rubric: Optional[Dict[str, Any]] = None
 
 # Health check endpoint
 @router.get("/health/", response_model=HealthCheck)
@@ -476,21 +510,196 @@ async def generate_questions(request: QuestionGenerationRequest):
         logger.error(f"Question generation failed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Question generation failed: {str(e)}")
 
+# Goal 2: topic/book-scoped question generation with citations
+@router.post("/generate-questions-scoped/")
+async def generate_questions_scoped(request: ScopedQuestionGenerationRequest):
+    try:
+        # Build Qdrant filters
+        filters: Dict[str, Any] = {}
+        for k in [
+            "curriculum","grade","subject","subject_id","term","book","chapter","section"
+        ]:
+            v = getattr(request, k)
+            if v is not None:
+                filters[k] = v
+        # topic filters: nested field `topics`
+        topic_filters: Dict[str, Any] = {}
+        if request.topic_id is not None:
+            topic_filters["topic_id"] = request.topic_id
+        if request.topic_name is not None:
+            topic_filters["topic_name"] = request.topic_name
+
+        # Retrieve seed query to pull relevant chunks. If no textual query is provided,
+        # we use a generic topical prompt to retrieve broad coverage.
+        seed_query = request.topic_name or "أسئلة تعليمية من هذا الكتاب/الموضوع"
+        query_embedding = await embedding_service.generate_query_embedding(seed_query)
+
+        # Primary vector search within hierarchical filters
+        search_results = await vector_db_service.search_similar(
+            query_vector=query_embedding.tolist(),
+            limit=settings.RERANK_TOP_K * 4,
+            score_threshold=0.2,
+            filters=filters if filters else None,
+        )
+
+        # Optional: intra-topic filter on the returned payloads if topic filters specified
+        if topic_filters:
+            def _topic_match(meta: Dict[str, Any]) -> bool:
+                topics = meta.get("topics") or []
+                if not isinstance(topics, list):
+                    return False
+                ok = True
+                if "topic_id" in topic_filters:
+                    ok = ok and any(str(t.get("topic_id")) == str(topic_filters["topic_id"]) for t in topics)
+                if "topic_name" in topic_filters:
+                    ok = ok and any(str(t.get("topic_name")) == str(topic_filters["topic_name"]) for t in topics)
+                return ok
+            search_results = [r for r in search_results if _topic_match(r.metadata)]
+
+        if not search_results:
+            return JSONResponse(
+                status_code=200,
+                content={"questions": [], "message": "No context found for the requested scope."}
+            )
+
+        # Rerank and deduplicate/diversify
+        reranked = await reranker_service.rerank_results(seed_query, search_results, method="hybrid")
+        # Diversify to reduce redundancy
+        diversified = await reranker_service.diversify_results(reranked, diversity_threshold=0.85)
+        top_context = diversified[: settings.FINAL_TOP_K]
+
+        # Build labeled context: S1, S2, ... with provenance
+        labeled: List[Dict[str, Any]] = []
+        for idx, r in enumerate(top_context, 1):
+            labeled.append({
+                "id": f"S{idx}",
+                "text": r.text,
+                "meta": {
+                    "source_file": r.metadata.get("source_file"),
+                    "page": r.metadata.get("page"),
+                    "chapter": r.metadata.get("chapter"),
+                    "section": r.metadata.get("section"),
+                }
+            })
+
+        # Generate exactly N questions with citations
+        lang = request.language or "ar"
+        questions = await llm_service.generate_scoped_questions_with_citations(labeled, request.num_questions, lang)
+
+        return {
+            "scope": request.model_dump(exclude_none=True),
+            "questions": questions,
+            "sources": labeled,
+            "count": len(questions),
+        }
+    except Exception as e:
+        logger.error(f"Scoped question generation failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Scoped question generation failed: {str(e)}")
+
+# Goal 4: classify Q&A into topics and optionally update Qdrant payload
+@router.post("/classify-topic/", response_model=TopicAssignmentResponse)
+async def classify_topic(request: TopicAssignmentRequest):
+    try:
+        # Build candidate topics from Qdrant scope when available
+        candidates: List[Dict[str, Any]] = []
+        scope = request.scope_filters or {}
+        # Plan: use a broad embedding search to gather diverse chunks, then extract unique topics
+        seed = request.question[:64]
+        query_vec = await embedding_service.generate_query_embedding(seed)
+        results = await vector_db_service.search_similar(
+            query_vector=query_vec.tolist(),
+            limit=max(50, settings.FINAL_TOP_K * 10),
+            score_threshold=0.2,
+            filters=scope if scope else None,
+        )
+        # Extract topic candidates from payload
+        seen: Dict[str, bool] = {}
+        for r in results:
+            for t in (r.metadata.get("topics") or []):
+                key = f"{t.get('topic_id')}:::{t.get('topic_name')}"
+                if key in seen:
+                    continue
+                seen[key] = True
+                candidates.append({
+                    "topic_id": t.get("topic_id"),
+                    "topic_name": t.get("topic_name", ""),
+                    "context": r.text,
+                })
+                if len(candidates) >= request.top_k:
+                    break
+            if len(candidates) >= request.top_k:
+                break
+
+        # If no topics found, return empty
+        if not candidates:
+            return TopicAssignmentResponse(candidates=[], assigned=None)
+
+        ranked = await llm_service.classify_topic(
+            question=request.question,
+            answer=request.answer,
+            candidates=candidates,
+            language="ar",
+        )
+
+        assigned = ranked[0] if ranked else None
+
+        # Optional: update Qdrant payload to reflect assignment on matched chunks
+        if request.update_qdrant and assigned is not None:
+            # choose points that mention the assigned topic
+            affected_chunk_ids: List[str] = []
+            for r in results:
+                topics = r.metadata.get("topics") or []
+                if any(
+                    (assigned.topic_id is not None and t.get("topic_id") == assigned.topic_id) or
+                    (assigned.topic_name and t.get("topic_name") == assigned.topic_name)
+                    for t in topics
+                ):
+                    affected_chunk_ids.append(r.chunk_id)
+            if affected_chunk_ids:
+                await vector_db_service.update_payload_by_chunk_ids(
+                    affected_chunk_ids,
+                    {
+                        "last_assigned_topic": assigned.model_dump(),
+                        "assigned_topics": (assigned.model_dump(),),
+                    },
+                )
+
+        return TopicAssignmentResponse(
+            candidates=[TopicCandidate(**c.model_dump()) for c in ranked],
+            assigned=assigned,
+        )
+    except Exception as e:
+        logger.error(f"classify-topic failed: {e}")
+        raise HTTPException(status_code=500, detail=f"classify-topic failed: {str(e)}")
+
 # Answer evaluation endpoint
 @router.post("/evaluate-answer/")
 async def evaluate_answer(request: AnswerEvaluationRequest):
     """Evaluate student answer against correct answer"""
     try:
         try:
-            evaluation = await llm_service.evaluate_answer(
+            result = await llm_service.evaluate_answer(
                 request.question, request.student_answer, request.correct_answer
             )
         except Exception:
-            evaluation = await gemini_service.evaluate_answer(
+            result = await gemini_service.evaluate_answer(
                 request.question, request.student_answer, request.correct_answer
             )
+
+        # Persist evaluation for traceability
+        try:
+            record = {
+                **result,
+                "question": request.question,
+                "student_answer": request.student_answer,
+                "correct_answer": request.correct_answer,
+                "rubric": request.rubric or None,
+            }
+            eval_store.append(record)
+        except Exception:
+            pass
         
-        return evaluation
+        return result
         
     except Exception as e:
         logger.error(f"Answer evaluation failed: {str(e)}")
@@ -631,6 +840,59 @@ async def reindex_documents():
     except Exception as e:
         logger.error(f"Reindexing failed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Reindexing failed: {str(e)}")
+
+# Index a local PDF with metadata (Goal 1 support)
+@router.post("/index-local/")
+async def index_local_pdf(request: IndexLocalRequest):
+    try:
+        pdf_path = Path(request.pdf_path)
+        if not pdf_path.exists():
+            raise HTTPException(status_code=404, detail="PDF not found")
+
+        # OCR
+        ocr_result = await ocr_service.extract_text_from_pdf(str(pdf_path))
+        if not ocr_result.text:
+            raise HTTPException(status_code=500, detail="OCR extracted no text")
+
+        # Chunk with per-page linkage
+        base_meta: Dict[str, Any] = {}
+        if request.hierarchy:
+            base_meta.update(request.hierarchy.model_dump(exclude_none=True))
+        if request.topics:
+            base_meta["topics"] = [t.model_dump() for t in request.topics]
+        if request.topic_details:
+            base_meta["topic_details"] = request.topic_details
+
+        chunks = await text_processor.process_and_chunk_text(
+            ocr_result.text,
+            str(pdf_path),
+            metadata={
+                **base_meta,
+                "ocr_confidence": ocr_result.confidence,
+                "language": ocr_result.language_detected,
+                "page_count": ocr_result.num_pages,
+            },
+        )
+        if not chunks:
+            raise HTTPException(status_code=500, detail="No chunks generated")
+
+        # Embed and store
+        embeddings = await embedding_service.generate_embeddings(chunks)
+        stored = await vector_db_service.add_embeddings(embeddings)
+        if not stored:
+            raise HTTPException(status_code=500, detail="Failed to store embeddings")
+
+        return {
+            "message": "Indexing completed",
+            "pdf": str(pdf_path),
+            "chunks_created": len(chunks),
+            "pages": ocr_result.num_pages,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"index-local failed: {e}")
+        raise HTTPException(status_code=500, detail=f"index-local failed: {str(e)}")
 
 # System info endpoint
 @router.get("/system-info/")
