@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     
     # Embedding Models
     EMBEDDING_MODEL: str = "Qwen/Qwen3-Embedding-0.6B"
+    HF_HOME: str = "data/hf_home"
     EMBEDDING_BACKEND: str = "hf"  # options: hf | llama_cpp | sentence_transformers
     EMBEDDING_MODEL_PATH: str = ""  # optional GGUF path if using llama_cpp
     
@@ -75,7 +76,23 @@ class Settings(BaseSettings):
 # Create settings instance
 settings = Settings()
 
-# Ensure directories exist
-for directory in [settings.UPLOAD_DIR, settings.PROCESSED_DIR, 
-                 settings.CHUNKS_DIR, settings.LOGS_DIR, settings.EVALS_DIR, settings.CHROMA_PERSIST_DIR]:
+# Ensure directories exist (including HF cache dirs if configured)
+dirs = [
+    settings.UPLOAD_DIR,
+    settings.PROCESSED_DIR,
+    settings.CHUNKS_DIR,
+    settings.LOGS_DIR,
+    settings.EVALS_DIR,
+    settings.CHROMA_PERSIST_DIR,
+]
+try:
+    if getattr(settings, 'HF_HOME', ''):
+        dirs.extend([
+            os.path.join(settings.HF_HOME, 'transformers'),
+            os.path.join(settings.HF_HOME, 'hub'),
+        ])
+except Exception:
+    pass
+
+for directory in dirs:
     os.makedirs(directory, exist_ok=True)

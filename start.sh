@@ -31,6 +31,13 @@ info() { echo -e "\033[0;32m$*\033[0m"; }
 warn() { echo -e "\033[1;33m$*\033[0m" 1>&2; }
 err()  { echo -e "\033[0;31m$*\033[0m" 1>&2; }
 
+# Ensure local HF caches to avoid filling default disk and disable xet backend
+export HF_HOME="${PROJECT_DIR}/data/hf_home"
+export TRANSFORMERS_CACHE="${HF_HOME}/transformers"
+export HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
+export HF_HUB_DISABLE_XET=1
+mkdir -p "$TRANSFORMERS_CACHE" "$HUGGINGFACE_HUB_CACHE" >/dev/null 2>&1 || true
+
 mem_available_gib() {
   awk '/MemAvailable/ { printf "%.1f\n", $2/1024/1024 }' /proc/meminfo 2>/dev/null || echo "0"
 }

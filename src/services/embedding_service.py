@@ -87,8 +87,18 @@ class EmbeddingService:
                 self.logger.info(f"Initializing HF embedding model: {settings.EMBEDDING_MODEL} on {self.device}")
                 def _load_hf():
                     from transformers import AutoModel, AutoTokenizer  # type: ignore
-                    tok = AutoTokenizer.from_pretrained(settings.EMBEDDING_MODEL, trust_remote_code=True)
-                    mdl = AutoModel.from_pretrained(settings.EMBEDDING_MODEL, trust_remote_code=True, device_map='auto' if self.device=='cuda' else None)
+                    cache_dir = os.environ.get('TRANSFORMERS_CACHE') or os.path.join(os.getcwd(), 'data', 'hf_home', 'transformers')
+                    tok = AutoTokenizer.from_pretrained(
+                        settings.EMBEDDING_MODEL,
+                        trust_remote_code=True,
+                        cache_dir=cache_dir,
+                    )
+                    mdl = AutoModel.from_pretrained(
+                        settings.EMBEDDING_MODEL,
+                        trust_remote_code=True,
+                        device_map='auto' if self.device=='cuda' else None,
+                        cache_dir=cache_dir,
+                    )
                     return tok, mdl
                 self.hf_tokenizer, self.hf_model = await loop.run_in_executor(self.executor, _load_hf)
                 self.backend = 'hf'
