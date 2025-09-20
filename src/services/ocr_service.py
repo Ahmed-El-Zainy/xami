@@ -16,6 +16,7 @@ import warnings
 import subprocess
 import sys
 from pathlib import Path
+import shutil
 
 import fitz  # PyMuPDF
 
@@ -97,22 +98,13 @@ class ModelDownloader:
             return False
     
     async def setup_model_files(self):
-        """Setup additional model configuration files"""
+        """Ensure our configuration file is present/updated for new Transformers processors."""
         try:
-            # Copy configuration files if they don't exist
-            config_files = {
-                "configuration_dots.py": self._get_configuration_dots_content(),
-                "modeling_dots_ocr.py": self._get_modeling_ocr_content(),
-                "modeling_dots_vision.py": self._get_modeling_vision_content()
-            }
-            
-            for filename, content in config_files.items():
-                file_path = self.model_dir / filename
-                if not file_path.exists():
-                    with open(file_path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    self.logger.info(f"Created {filename}")
-                    
+            # Always (re)write configuration_dots.py to be compatible with newer Transformers
+            file_path = self.model_dir / "configuration_dots.py"
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(self._get_configuration_dots_content())
+            self.logger.info("Ensured updated configuration_dots.py")
         except Exception as e:
             self.logger.error(f"Error setting up model files: {str(e)}")
     
@@ -121,7 +113,20 @@ class ModelDownloader:
         return '''from typing import Any, Optional
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.qwen2 import Qwen2Config
-from transformers import Qwen2_5_VLProcessor, AutoProcessor
+from transformers import AutoProcessor
+try:
+    from transformers import Qwen2_5_VLProcessor
+except Exception:  # fallback for older namespaces
+    from transformers.models.qwen2_5_vl import Qwen2_5_VLProcessor
+
+try:
+    from transformers import Qwen2_5_VLVideoProcessor as _QVideoProc
+except Exception:
+    try:
+        from transformers import Qwen2VLVideoProcessor as _QVideoProc
+    except Exception:
+        _QVideoProc = None
+
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
@@ -186,8 +191,14 @@ class DotsOCRConfig(Qwen2Config):
 
 
 class DotsVLProcessor(Qwen2_5_VLProcessor):
-    def __init__(self, image_processor=None, tokenizer=None, chat_template=None, **kwargs):
-        super().__init__(image_processor, tokenizer, chat_template=chat_template)
+    def __init__(self, image_processor=None, tokenizer=None, video_processor=None, chat_template=None, **kwargs):
+        # Backward/forward-compat: create a dummy video processor if missing
+        if video_processor is None and _QVideoProc is not None:
+            try:
+                video_processor = _QVideoProc()
+            except Exception:
+                pass
+        super().__init__(image_processor, tokenizer, video_processor, chat_template=chat_template)
         self.image_token = "<|imgpad|>" if not hasattr(tokenizer, "image_token") else tokenizer.image_token
 
 
@@ -301,6 +312,21 @@ class DotsOCRService:
             import importlib
             importlib.import_module("transformers.models.qwen2")
             os.environ["HF_MODULES_CACHE"] = os.path.join(str(Path(self.model_path).parent.parent), ".hf_modules_cache")
+
+            # Ensure our compatible configuration file is present and refresh HF modules cache for DotsOCR
+            try:
+                # Write/refresh configuration_dots.py to the model path
+                with open(Path(self.model_path) / "configuration_dots.py", 'w', encoding='utf-8') as f:
+                    f.write(self.downloader._get_configuration_dots_content())
+            except Exception:
+                pass
+
+            try:
+                cache_dir = Path(os.environ.get("HF_MODULES_CACHE", "")) / "DotsOCR"
+                if cache_dir.exists():
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+            except Exception:
+                pass
             
             # Use environment variable to force CPU if needed
             device_map_value = settings.DOTS_OCR_DEVICE
